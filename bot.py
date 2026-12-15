@@ -149,7 +149,7 @@ async def only_owner(handler, event, data):
 @dp.message(Command("start", "cancel"))
 async def start(m: Message, state: FSMContext):
     await state.clear()
-    await m.answer("Привет! Выбирай кнопку 👇", reply_markup=MENU)
+    await m.answer("Привет, Ксюша! Выбирай кнопку", reply_markup=MENU)
 
 
 @dp.message(F.text == CALC)
