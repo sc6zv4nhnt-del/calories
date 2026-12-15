@@ -3,6 +3,8 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import aiohttp
+import zxingcpp
+from PIL import Image
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command
@@ -154,7 +156,7 @@ async def start(m: Message, state: FSMContext):
 async def calc(m: Message, state: FSMContext):
     await state.clear()
     await state.set_state(S.search)
-    await m.answer("Напиши название продукта или цифры штрихкода:")
+    await m.answer("Напиши название продукта, цифры штрихкода или пришли его фото:")
 
 
 @dp.message(F.text == ADD)
@@ -221,6 +223,20 @@ async def pick(cb: CallbackQuery, state: FSMContext):
     await state.set_state(S.grams)
     await cb.message.answer(f"<b>{html.escape(name)}</b>\nНа 100 г: {kcal:.0f} ккал, "
                             f"Б {p:g} · Ж {f:g} · У {c:g}\n\nСколько граммов?")
+
+
+@dp.message(F.photo)
+async def photo(m: Message, state: FSMContext, bot: Bot):
+    buf = await bot.download(m.photo[-1])
+    codes = [r.text for r in zxingcpp.read_barcodes(Image.open(buf))
+             if r.text.isdigit() and len(r.text) >= 8]
+    if not codes:
+        return await m.answer("Не вижу штрихкод. Сфотографируй ближе, ровно и без бликов "
+                              "или пришли цифры под ним.")
+    await state.clear()
+    await state.set_state(S.search)
+    await m.answer(f"Штрихкод: {codes[0]}")
+    await show_results(m, state, codes[0], online=False)
 
 
 @dp.message(S.search, F.text)

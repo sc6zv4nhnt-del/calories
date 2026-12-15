@@ -1,3 +1,5 @@
 aiogram>=3.13,<4
 python-dotenv
 tzdata
+zxing-cpp
+Pillow
