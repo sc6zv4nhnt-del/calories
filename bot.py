@@ -30,7 +30,10 @@ MENU = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
     [KeyboardButton(text=CALC), KeyboardButton(text=WATER)],
     [KeyboardButton(text=ADD), KeyboardButton(text=STATS)]])
 
-db = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.db"))
+DB_PATH = os.getenv("DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.db")
+os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+logging.warning("База данных: %s", DB_PATH)
+db = sqlite3.connect(DB_PATH)
 db.executescript("""
 CREATE TABLE IF NOT EXISTS products(
   id INTEGER PRIMARY KEY, name TEXT, key TEXT UNIQUE, kcal REAL, p REAL, f REAL, c REAL);
