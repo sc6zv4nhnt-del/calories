@@ -10,7 +10,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
                            KeyboardButton, Message, ReplyKeyboardMarkup)
 from dotenv import load_dotenv
 
@@ -80,6 +80,7 @@ if "mine" not in [r[1] for r in db.execute("PRAGMA table_info(products)")]:
 
 
 class S(StatesGroup):
+    goal = State()
     dish_name = State()
     dish_weight = State()
     rename = State()
@@ -99,6 +100,58 @@ def save_product(name, kcal, p, f, c, overwrite=True):
     with db:
         db.execute(f"INSERT OR {verb} INTO products(name,key,kcal,p,f,c) VALUES(?,?,?,?,?,?)",
                    (name, norm(name), kcal, p, f, c))
+
+
+def setting(key):
+    row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def set_setting(key, value):
+    with db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, str(value)))
+
+
+GOAL_PROMPT = ("Какая у тебя дневная цель? Напиши калории (например, 2000) "
+               "или 4 числа: ккал белки жиры углеводы. Изменить потом: /goal")
+
+
+def goal_text(total):
+    goal = setting("kcal_goal")
+    if not goal:
+        return "Цель не задана: /goal"
+    values = [float(x) for x in goal.split()]
+    left = values[0] - total[0]
+    text = f"🎯 Цель {values[0]:.0f} ккал, " + (f"осталось {left:.0f}" if left >= 0 else f"выше на {-left:.0f}")
+    if len(values) == 4:
+        text += "\nБ {:.0f}/{:.0f} · Ж {:.0f}/{:.0f} · У {:.0f}/{:.0f}".format(
+            total[1], values[1], total[2], values[2], total[3], values[3])
+    return text
+
+
+def recent_kb():
+    rows = db.execute("SELECT id,name,grams FROM diary WHERE id IN "
+                      "(SELECT MAX(id) FROM diary GROUP BY name) ORDER BY id DESC LIMIT 6").fetchall()
+    kb = [[InlineKeyboardButton(text=f"{n[:40]} · {g:g} г", callback_data=f"again:{i}")] for i, n, g in rows]
+    return InlineKeyboardMarkup(inline_keyboard=kb) if kb else None
+
+
+def entries_kb():
+    rows = db.execute("SELECT id,name,grams FROM diary WHERE day=? ORDER BY id DESC LIMIT 30",
+                      (today_str(),)).fetchall()
+    kb = [[InlineKeyboardButton(text=f"🗑 {n[:40]} · {g:g} г", callback_data=f"rm:{i}")] for i, n, g in rows]
+    return InlineKeyboardMarkup(inline_keyboard=kb) if kb else None
+
+
+async def send_backup(bot: Bot):
+    path = DB_PATH + ".backup"
+    copy = sqlite3.connect(path)
+    db.backup(copy)
+    copy.close()
+    await bot.send_document(ALLOWED_ID, FSInputFile(path, filename=f"bot-{today_str()}.db"),
+                            caption="Резервная копия дневника. Не удаляй это сообщение.")
+    set_setting("backup", today_str())
+    os.remove(path)
 
 
 def mark_mine(name):
@@ -237,6 +290,8 @@ async def calc(m: Message, state: FSMContext):
     await state.clear()
     await state.set_state(S.search)
     await m.answer("Напиши название продукта, цифры штрихкода или пришли его фото:")
+    if recent_kb():
+        await m.answer("Или повтори недавнее (запишется сразу):", reply_markup=recent_kb())
 
 
 @dp.message(F.text == WATER)
@@ -391,6 +446,62 @@ async def dish_weight(m: Message, state: FSMContext):
     await m.answer("Блюдо сохранено ✅\n\n" + card(dish["name"], *per100), reply_markup=product_kb(pid))
 
 
+@dp.message(Command("goal"))
+async def goal_cmd(m: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(S.goal)
+    await m.answer(GOAL_PROMPT)
+
+
+@dp.message(Command("backup"))
+async def backup_cmd(m: Message, bot: Bot):
+    await send_backup(bot)
+
+
+@dp.message(S.goal, F.text)
+async def goal_save(m: Message, state: FSMContext):
+    try:
+        values = [number(x) for x in m.text.split()]
+        if len(values) not in (1, 4):
+            raise ValueError
+    except ValueError:
+        return await m.answer(GOAL_PROMPT)
+    if not 1200 <= values[0] <= 5000:
+        return await m.answer("Я принимаю цель от 1200 до 5000 ккал. Если врач назначил другую, "
+                              "лучше вести её под его контролем.")
+    set_setting("kcal_goal", " ".join(f"{v:g}" for v in values))
+    await state.clear()
+    await m.answer("Цель сохранила ✅", reply_markup=MENU)
+
+
+@dp.callback_query(F.data.startswith("again:"))
+async def again(cb: CallbackQuery):
+    row = db.execute("SELECT name,grams,kcal,p,f,c FROM diary WHERE id=?",
+                     (int(cb.data.split(":")[1]),)).fetchone()
+    if not row:
+        return await cb.answer("Записи уже нет", show_alert=True)
+    name, g, *vals = row
+    with db:
+        db.execute("INSERT INTO diary(day,name,grams,kcal,p,f,c) VALUES(?,?,?,?,?,?,?)",
+                   (today_str(), name, g, *vals))
+    await cb.answer()
+    await cb.message.answer(f"Записала ✅ {html.escape(name)}, {g:g} г: {vals[0]:.0f} ккал")
+
+
+@dp.callback_query(F.data == "entries")
+async def entries(cb: CallbackQuery):
+    await cb.answer()
+    await cb.message.answer("Нажми на запись, чтобы удалить:", reply_markup=entries_kb())
+
+
+@dp.callback_query(F.data.startswith("rm:"))
+async def remove_entry(cb: CallbackQuery):
+    with db:
+        db.execute("DELETE FROM diary WHERE id=?", (int(cb.data.split(":")[1]),))
+    await cb.answer("Удалено")
+    await cb.message.edit_reply_markup(reply_markup=entries_kb())
+
+
 @dp.message(F.text == ADD)
 async def add(m: Message, state: FSMContext):
     await state.clear()
@@ -408,6 +519,7 @@ async def stats(m: Message, state: FSMContext):
     lines += [f"• {html.escape(r[0])}, {r[1]:g} г: {r[2]:.0f} ккал" for r in rows] or ["Пока пусто"]
     total = [sum(r[i] for r in rows) for i in range(2, 6)]
     lines.append("\n<b>Итого:</b> {:.0f} ккал\nБ {:.1f} · Ж {:.1f} · У {:.1f}".format(*total))
+    lines.append(goal_text(total))
     lines.append(water_text())
     week = db.execute("SELECT day, SUM(kcal) FROM diary WHERE day>=? GROUP BY day ORDER BY day",
                       ((today - timedelta(days=6)).isoformat(),)).fetchall()
@@ -416,7 +528,7 @@ async def stats(m: Message, state: FSMContext):
         lines += [f"{d[8:]}.{d[5:7]}: {k:.0f} ккал" for d, k in week]
         lines.append(f"Среднее за записанные дни: {sum(k for _, k in week) / len(week):.0f} ккал")
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="↩️ Удалить последнюю запись", callback_data="undo")]]) if rows else None
+        InlineKeyboardButton(text="✏️ Удалить записи за сегодня", callback_data="entries")]]) if rows else None
     await m.answer("\n".join(lines)[-4000:] if len(rows) > 60 else "\n".join(lines), reply_markup=kb)
 
 
@@ -545,6 +657,12 @@ async def reminders(bot: Bot):
                         reply_markup=water_kb())
                 except Exception:
                     logging.exception("Не удалось отправить напоминание")
+        last = setting("backup")
+        if now.hour >= 12 and (not last or (now.date() - datetime.fromisoformat(last).date()).days >= 7):
+            try:
+                await send_backup(bot)
+            except Exception:
+                logging.exception("Не удалось отправить копию")
         await asyncio.sleep(30)
 
 
@@ -553,6 +671,12 @@ async def main():
     for food in FOODS:
         save_product(*food, overwrite=False)
     bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    if not setting("kcal_goal"):
+        try:
+            await dp.fsm.get_context(bot=bot, chat_id=ALLOWED_ID, user_id=ALLOWED_ID).set_state(S.goal)
+            await bot.send_message(ALLOWED_ID, GOAL_PROMPT)
+        except Exception:
+            logging.exception("Не удалось спросить цель")
     task = asyncio.create_task(reminders(bot))
     try:
         await dp.start_polling(bot)
