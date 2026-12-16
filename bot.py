@@ -20,11 +20,14 @@ load_dotenv()
 TOKEN = os.environ["BOT_TOKEN"]
 ALLOWED_ID = int(os.environ["ALLOWED_ID"])
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Moscow"))
+DEFAULT_GOAL = int(os.getenv("WATER_GOAL", "2000"))
+REMIND_HOURS = {int(h) for h in os.getenv("REMIND_HOURS", "10,12,14,16,18,20").split(",") if h.strip()}
+WATER = "💧 Вода"
 UA = {"User-Agent": "PersonalCalorieBot/1.0"}
 
 CALC, ADD, STATS = "🍽 Посчитать калории", "➕ Добавить продукт", "📊 Статистика"
 MENU = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
-    [KeyboardButton(text=CALC)],
+    [KeyboardButton(text=CALC), KeyboardButton(text=WATER)],
     [KeyboardButton(text=ADD), KeyboardButton(text=STATS)]])
 
 db = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.db"))
@@ -33,7 +36,32 @@ CREATE TABLE IF NOT EXISTS products(
   id INTEGER PRIMARY KEY, name TEXT, key TEXT UNIQUE, kcal REAL, p REAL, f REAL, c REAL);
 CREATE TABLE IF NOT EXISTS diary(
   id INTEGER PRIMARY KEY, day TEXT, name TEXT, grams REAL, kcal REAL, p REAL, f REAL, c REAL);
+CREATE TABLE IF NOT EXISTS water(id INTEGER PRIMARY KEY, day TEXT, ml INTEGER);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 """)
+
+
+def today_str():
+    return datetime.now(TZ).date().isoformat()
+
+
+def water_goal():
+    row = db.execute("SELECT value FROM settings WHERE key='goal'").fetchone()
+    return int(row[0]) if row else DEFAULT_GOAL
+
+
+def water_total():
+    return db.execute("SELECT COALESCE(SUM(ml),0) FROM water WHERE day=?", (today_str(),)).fetchone()[0]
+
+
+def water_text():
+    return f"💧 За день выпито {water_total()}/{water_goal()} мл"
+
+
+def water_kb():
+    add = [InlineKeyboardButton(text=f"+{v} мл", callback_data=f"water:{v}") for v in (200, 300, 500)]
+    undo = InlineKeyboardButton(text="↩️ Отменить последнее", callback_data="water:undo")
+    return InlineKeyboardMarkup(inline_keyboard=[add, [undo]])
 
 
 class S(StatesGroup):
@@ -149,7 +177,7 @@ async def only_owner(handler, event, data):
 @dp.message(Command("start", "cancel"))
 async def start(m: Message, state: FSMContext):
     await state.clear()
-    await m.answer("Привет, Ксюша! Выбирай кнопку", reply_markup=MENU)
+    await m.answer("Привет! Выбирай кнопку 👇", reply_markup=MENU)
 
 
 @dp.message(F.text == CALC)
@@ -157,6 +185,34 @@ async def calc(m: Message, state: FSMContext):
     await state.clear()
     await state.set_state(S.search)
     await m.answer("Напиши название продукта, цифры штрихкода или пришли его фото:")
+
+
+@dp.message(F.text == WATER)
+async def water(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer(water_text() + "\n\nИзменить норму: /norm 1800", reply_markup=water_kb())
+
+
+@dp.message(Command("norm"))
+async def set_norm(m: Message):
+    parts = m.text.split()
+    if len(parts) != 2 or not parts[1].isdecimal() or not 500 <= int(parts[1]) <= 5000:
+        return await m.answer("Напиши так: /norm 1800 (от 500 до 5000 мл)")
+    with db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES('goal', ?)", (parts[1],))
+    await m.answer(water_text())
+
+
+@dp.callback_query(F.data.startswith("water:"))
+async def water_button(cb: CallbackQuery):
+    value = cb.data.split(":")[1]
+    with db:
+        if value == "undo":
+            db.execute("DELETE FROM water WHERE id=(SELECT MAX(id) FROM water WHERE day=?)", (today_str(),))
+        else:
+            db.execute("INSERT INTO water(day,ml) VALUES(?,?)", (today_str(), int(value)))
+    await cb.answer("Готово")
+    await cb.message.answer(water_text(), reply_markup=water_kb())
 
 
 @dp.message(F.text == ADD)
@@ -176,6 +232,7 @@ async def stats(m: Message, state: FSMContext):
     lines += [f"• {html.escape(r[0])}, {r[1]:g} г: {r[2]:.0f} ккал" for r in rows] or ["Пока пусто"]
     total = [sum(r[i] for r in rows) for i in range(2, 6)]
     lines.append("\n<b>Итого:</b> {:.0f} ккал\nБ {:.1f} · Ж {:.1f} · У {:.1f}".format(*total))
+    lines.append(water_text())
     week = db.execute("SELECT day, SUM(kcal) FROM diary WHERE day>=? GROUP BY day ORDER BY day",
                       ((today - timedelta(days=6)).isoformat(),)).fetchall()
     if week:
@@ -286,12 +343,33 @@ async def new_bju(m: Message, state: FSMContext):
     await m.answer("Сохранила ✅ Если съела сейчас, напиши граммы. Если нет, нажми кнопку меню.")
 
 
+async def reminders(bot: Bot):
+    sent = None
+    while True:
+        now = datetime.now(TZ)
+        slot = (now.date(), now.hour)
+        if now.hour in REMIND_HOURS and now.minute < 5 and slot != sent:
+            sent = slot
+            if water_total() < water_goal():
+                try:
+                    await bot.send_message(
+                        ALLOWED_ID, f"Выпей воды 💧 За день выпито {water_total()}/{water_goal()} мл от нормы",
+                        reply_markup=water_kb())
+                except Exception:
+                    logging.exception("Не удалось отправить напоминание")
+        await asyncio.sleep(30)
+
+
 async def main():
     logging.basicConfig(level=logging.INFO)
     for food in FOODS:
         save_product(*food, overwrite=False)
     bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
-    await dp.start_polling(bot)
+    task = asyncio.create_task(reminders(bot))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        task.cancel()
 
 
 if __name__ == "__main__":
