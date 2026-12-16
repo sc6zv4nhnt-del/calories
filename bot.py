@@ -23,12 +23,14 @@ TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Moscow"))
 DEFAULT_GOAL = int(os.getenv("WATER_GOAL", "2000"))
 REMIND_HOURS = {int(h) for h in os.getenv("REMIND_HOURS", "10,12,14,16,18,20").split(",") if h.strip()}
 WATER = "💧 Вода"
+MINE = "🗂 Мои продукты"
 UA = {"User-Agent": "PersonalCalorieBot/1.0"}
 
 CALC, ADD, STATS = "🍽 Посчитать калории", "➕ Добавить продукт", "📊 Статистика"
 MENU = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
     [KeyboardButton(text=CALC), KeyboardButton(text=WATER)],
-    [KeyboardButton(text=ADD), KeyboardButton(text=STATS)]])
+    [KeyboardButton(text=MINE), KeyboardButton(text=ADD)],
+    [KeyboardButton(text=STATS)]])
 
 DB_PATH = os.getenv("DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.db")
 os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
@@ -67,7 +69,21 @@ def water_kb():
     return InlineKeyboardMarkup(inline_keyboard=[add, [undo]])
 
 
+# Миграция: помечаем свои продукты (всё, чего нет в базовом списке)
+if "mine" not in [r[1] for r in db.execute("PRAGMA table_info(products)")]:
+    base = {" ".join(f[0].lower().replace("ё", "е").split()) for f in FOODS}
+    with db:
+        db.execute("ALTER TABLE products ADD COLUMN mine INTEGER NOT NULL DEFAULT 0")
+        for pid, key in db.execute("SELECT id,key FROM products").fetchall():
+            if key not in base:
+                db.execute("UPDATE products SET mine=1 WHERE id=?", (pid,))
+
+
 class S(StatesGroup):
+    dish_name = State()
+    dish_weight = State()
+    rename = State()
+    rebju = State()
     search = State()
     grams = State()
     name = State()
@@ -83,6 +99,39 @@ def save_product(name, kcal, p, f, c, overwrite=True):
     with db:
         db.execute(f"INSERT OR {verb} INTO products(name,key,kcal,p,f,c) VALUES(?,?,?,?,?,?)",
                    (name, norm(name), kcal, p, f, c))
+
+
+def mark_mine(name):
+    with db:
+        db.execute("UPDATE products SET mine=1 WHERE key=?", (norm(name),))
+
+
+def get_product(pid):
+    return db.execute("SELECT name,kcal,p,f,c FROM products WHERE id=?", (pid,)).fetchone()
+
+
+def card(name, kcal, p, f, c):
+    return f"<b>{html.escape(name)}</b>\nНа 100 г: {kcal:.0f} ккал, Б {p:g} · Ж {f:g} · У {c:g}"
+
+
+def btn(text, data):
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def mine_kb(page=0):
+    rows = db.execute("SELECT id,name FROM products WHERE mine=1 ORDER BY key").fetchall()
+    page = max(0, min(page, max(len(rows) - 1, 0) // 8))
+    kb = [[btn(name[:55], f"p:{pid}")] for pid, name in rows[page * 8:page * 8 + 8]]
+    nav = ([btn("◀️", f"my:{page - 1}")] if page else []) + \
+          ([btn("▶️", f"my:{page + 1}")] if (page + 1) * 8 < len(rows) else [])
+    return InlineKeyboardMarkup(inline_keyboard=[[btn("🍲 Собрать блюдо", "dish:new")]] + kb + ([nav] if nav else []))
+
+
+def product_kb(pid):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [btn("🍽 Съела сейчас", f"eat:{pid}")],
+        [btn("✏️ Название", f"ren:{pid}"), btn("✏️ КБЖУ", f"bju:{pid}")],
+        [btn("🗑 Удалить", f"del:{pid}"), btn("⬅️ К списку", "my:0")]])
 
 
 def search_local(query):
@@ -218,6 +267,130 @@ async def water_button(cb: CallbackQuery):
     await cb.message.answer(water_text(), reply_markup=water_kb())
 
 
+@dp.message(F.text == MINE)
+async def my_list(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("Твои продукты и блюда:", reply_markup=mine_kb())
+
+
+@dp.callback_query(F.data.regexp(r"^(my|p|eat|ren|bju|del|delok):\d+$"))
+async def my_actions(cb: CallbackQuery, state: FSMContext):
+    action, num = cb.data.split(":")
+    num = int(num)
+    await cb.answer()
+    await state.clear()
+    if action == "my":
+        return await cb.message.edit_text("Твои продукты и блюда:",
+                                          reply_markup=mine_kb(num))
+    item = get_product(num)
+    if not item:
+        return await cb.message.answer("Этого продукта уже нет, открой список заново.")
+    if action == "p":
+        await cb.message.edit_text(card(*item), reply_markup=product_kb(num))
+    elif action == "eat":
+        await state.set_state(S.grams)
+        await state.update_data(product=list(item))
+        await cb.message.answer(card(*item) + "\n\nСколько граммов?")
+    elif action == "ren":
+        await state.set_state(S.rename)
+        await state.update_data(pid=num)
+        await cb.message.answer("Напиши новое название:")
+    elif action == "bju":
+        await state.set_state(S.rebju)
+        await state.update_data(pid=num)
+        await cb.message.answer("Напиши на 100 г: ккал белки жиры углеводы")
+    elif action == "del":
+        await cb.message.edit_text(f"Удалить «{html.escape(item[0])}»?",
+                                   reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                       btn("Да, удалить", f"delok:{num}"), btn("Отмена", f"p:{num}")]]))
+    elif action == "delok":
+        with db:
+            db.execute("DELETE FROM products WHERE id=?", (num,))
+        await cb.message.edit_text("Удалено ✅", reply_markup=mine_kb())
+
+
+@dp.message(S.rename, F.text)
+async def rename(m: Message, state: FSMContext):
+    pid = (await state.get_data())["pid"]
+    name = m.text.strip()[:80]
+    try:
+        with db:
+            db.execute("UPDATE products SET name=?, key=? WHERE id=?", (name, norm(name), pid))
+    except sqlite3.IntegrityError:
+        return await m.answer("Такое название уже есть, напиши другое.")
+    await state.clear()
+    item = get_product(pid)
+    if item:
+        await m.answer(card(*item), reply_markup=product_kb(pid))
+
+
+@dp.message(S.rebju, F.text)
+async def rebju(m: Message, state: FSMContext):
+    try:
+        kcal, p, f, c = map(number, m.text.split())
+        if kcal > 900 or p + f + c > 100.5:
+            raise ValueError
+    except ValueError:
+        return await m.answer("Нужно 4 числа на 100 г: ккал белки жиры углеводы")
+    pid = (await state.get_data())["pid"]
+    with db:
+        db.execute("UPDATE products SET kcal=?, p=?, f=?, c=? WHERE id=?", (kcal, p, f, c, pid))
+    await state.clear()
+    item = get_product(pid)
+    if item:
+        await m.answer(card(*item), reply_markup=product_kb(pid))
+
+
+@dp.callback_query(F.data.startswith("dish:"))
+async def dish_actions(cb: CallbackQuery, state: FSMContext):
+    action = cb.data.split(":")[1]
+    await cb.answer()
+    if action == "new":
+        await state.clear()
+        await state.set_state(S.dish_name)
+        return await cb.message.answer("Как назовём блюдо?")
+    if action == "cancel":
+        await state.clear()
+        return await cb.message.answer("Отменила.")
+    dish = (await state.get_data()).get("dish")
+    if not dish or not dish["parts"]:
+        return await cb.message.answer("Нет ингредиентов, начни блюдо заново.")
+    raw = sum(x[1] for x in dish["parts"])
+    await state.set_state(S.dish_weight)
+    await cb.message.answer(f"Сколько весит готовое блюдо в граммах? Сырые ингредиенты: {raw:g} г.\n"
+                            "Взвесь без кастрюли. Если вес не менялся, напиши это же число.")
+
+
+@dp.message(S.dish_name, F.text)
+async def dish_name(m: Message, state: FSMContext):
+    name = m.text.strip()[:80]
+    if db.execute("SELECT 1 FROM products WHERE key=?", (norm(name),)).fetchone():
+        return await m.answer("Такое название уже есть, напиши другое.")
+    await state.update_data(dish={"name": name, "parts": []})
+    await state.set_state(S.search)
+    await m.answer("Напиши первый ингредиент (или пришли фото штрихкода):")
+
+
+@dp.message(S.dish_weight, F.text)
+async def dish_weight(m: Message, state: FSMContext):
+    dish = (await state.get_data())["dish"]
+    try:
+        weight = number(m.text)
+        if weight == 0:
+            raise ValueError
+        per100 = [sum(x[i] for x in dish["parts"]) * 100 / weight for i in range(2, 6)]
+        if per100[0] > 900 or sum(per100[1:]) > 100.5:
+            raise ValueError
+    except ValueError:
+        return await m.answer("Проверь вес и напиши его числом в граммах.")
+    per100 = [round(v, 1) for v in per100]
+    save_product(dish["name"], *per100)
+    mark_mine(dish["name"])
+    await state.clear()
+    pid = db.execute("SELECT id FROM products WHERE key=?", (norm(dish["name"]),)).fetchone()[0]
+    await m.answer("Блюдо сохранено ✅\n\n" + card(dish["name"], *per100), reply_markup=product_kb(pid))
+
+
 @dp.message(F.text == ADD)
 async def add(m: Message, state: FSMContext):
     await state.clear()
@@ -293,7 +466,8 @@ async def photo(m: Message, state: FSMContext, bot: Bot):
     if not codes:
         return await m.answer("Не вижу штрихкод. Сфотографируй ближе, ровно и без бликов "
                               "или пришли цифры под ним.")
-    await state.clear()
+    if not (await state.get_data()).get("dish"):
+        await state.clear()
     await state.set_state(S.search)
     await m.answer(f"Штрихкод: {codes[0]}")
     await show_results(m, state, codes[0], online=False)
@@ -315,6 +489,16 @@ async def grams(m: Message, state: FSMContext):
     name, *per100 = (await state.get_data())["product"]
     kcal, p, f, c = (v * g / 100 for v in per100)
     save_product(name, *per100, overwrite=False)  # запоминаем найденное
+    dish = (await state.get_data()).get("dish")
+    if dish:  # это ингредиент блюда, в дневник не пишем
+        dish["parts"].append([name, g, kcal, p, f, c])
+        await state.update_data(dish=dish)
+        await state.set_state(S.search)
+        lines = [f"• {html.escape(x[0])}: {x[1]:g} г" for x in dish["parts"]]
+        return await m.answer("\n".join(lines) + "\n\nНапиши следующий ингредиент или нажми «Готово».",
+                              reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                  [btn("✅ Готово", "dish:done"), btn("✖️ Отмена", "dish:cancel")]]))
+    mark_mine(name)
     with db:
         db.execute("INSERT INTO diary(day,name,grams,kcal,p,f,c) VALUES(?,?,?,?,?,?,?)",
                    (datetime.now(TZ).date().isoformat(), name, g, kcal, p, f, c))
@@ -341,9 +525,10 @@ async def new_bju(m: Message, state: FSMContext):
         return await m.answer("Нужно 4 числа на 100 г: ккал белки жиры углеводы")
     name = (await state.get_data())["name"]
     save_product(name, kcal, p, f, c)
+    mark_mine(name)
     await state.update_data(product=[name, kcal, p, f, c])
     await state.set_state(S.grams)
-    await m.answer("Сохранила ✅ Если съела сейчас, напиши граммы. Если нет, нажми кнопку меню.")
+    await m.answer("Сохранила ✅ Напиши граммы, если нужно записать. Если нет, нажми кнопку меню.")
 
 
 async def reminders(bot: Bot):
